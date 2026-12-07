@@ -770,25 +770,25 @@ router.get('/pickups', authenticate, authorize('recycler'), async (req,res) => {
       l.id lot_id,l.collector_id,cu.name collector_name,l.estimated_weight_kg collector_estimated_weight_kg,
       l.address lot_address,l.latitude lot_latitude,l.longitude lot_longitude,
       (SELECT q.id FROM qr_handovers q WHERE q.pickup_id=p.id AND
-       (q.lot_id=l.id OR (q.lot_id IS NULL AND (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       (q.lot_id=l.id OR (q.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        ORDER BY (q.lot_id IS NULL),q.id LIMIT 1) qr_handover_id,
       (SELECT q.status FROM qr_handovers q WHERE q.pickup_id=p.id AND
-       (q.lot_id=l.id OR (q.lot_id IS NULL AND (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       (q.lot_id=l.id OR (q.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        ORDER BY (q.lot_id IS NULL),q.id LIMIT 1) qr_status,
       (SELECT q.expires_at FROM qr_handovers q WHERE q.pickup_id=p.id AND
-       (q.lot_id=l.id OR (q.lot_id IS NULL AND (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       (q.lot_id=l.id OR (q.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        ORDER BY (q.lot_id IS NULL),q.id LIMIT 1) qr_expires_at,
       (SELECT wr.weight_kg FROM weight_records wr WHERE wr.pickup_id=p.id
-       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        AND wr.side='collector' LIMIT 1) collector_weight_kg,
       (SELECT wr.weight_kg FROM weight_records wr WHERE wr.pickup_id=p.id
-       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        AND wr.side='recycler' LIMIT 1) recycler_weight_kg,
       (SELECT wr.difference_percent FROM weight_records wr WHERE wr.pickup_id=p.id
-       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        AND wr.side='recycler' LIMIT 1) difference_percent,
       (SELECT wr.review_status FROM weight_records wr WHERE wr.pickup_id=p.id
-       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       AND (wr.lot_id=l.id OR (wr.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        AND wr.side='recycler' LIMIT 1) weight_review_status,
       t.id transaction_id,t.transaction_reference,t.accepted_quantity_kg,t.agreed_rate_per_kg,
       t.gross_amount,t.approved_deductions,t.approved_deduction_reason,t.final_payable,
@@ -799,9 +799,14 @@ router.get('/pickups', authenticate, authorize('recycler'), async (req,res) => {
      FROM pickups p JOIN clusters c ON c.id=p.cluster_id JOIN materials m ON m.id=c.material_id
      JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
      JOIN users cu ON cu.id=l.collector_id
+     LEFT JOIN (
+       SELECT cluster_id,COUNT(*) member_count
+       FROM cluster_members
+       GROUP BY cluster_id
+     ) legacy_count ON legacy_count.cluster_id=p.cluster_id
      LEFT JOIN transactions t ON t.pickup_id=p.id AND
        (t.lot_id=l.id OR (t.lot_id IS NULL AND
-        (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+        COALESCE(legacy_count.member_count,0)=1))
      LEFT JOIN payments py ON py.transaction_id=t.id
      WHERE p.recycler_profile_id=? ORDER BY p.created_at DESC,l.id`,
     [profile.id]
