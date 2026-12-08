@@ -142,11 +142,21 @@ router.get('/offers', authenticate, authorize('recycler'), async (req,res) => {
               (c.reserved_recycler_profile_id IS NULL OR c.reserved_recycler_profile_id=rr.recycler_profile_id) can_accept_cluster,
               o.id,o.status,
               (SELECT COUNT(DISTINCT cm.lot_id) FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
-               WHERE cm.cluster_id=c.id AND l.material_id=c.material_id AND l.quality_grade=c.quality_grade
+               WHERE cm.cluster_id=c.id AND c.material_id=rr.material_id
+                 AND c.quality_grade=rr.quality_grade
+                 AND l.material_id=rr.material_id AND l.quality_grade=rr.quality_grade
+                 AND NOT EXISTS (
+                   SELECT 1 FROM cluster_members incompatible_cm
+                   JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+                   WHERE incompatible_cm.cluster_id=c.id
+                     AND (incompatible_l.material_id<>c.material_id
+                       OR incompatible_l.quality_grade<>c.quality_grade)
+                 )
                  AND (l.status IN ('available','clustered')
                    OR (l.status='reserved' AND c.reserved_recycler_profile_id=rr.recycler_profile_id))) collector_count
        FROM recycler_requests rr
-       JOIN clusters c ON c.id=rr.cluster_id AND c.material_id=rr.material_id AND c.quality_grade=rr.quality_grade
+       JOIN clusters c ON c.id=rr.cluster_id AND c.material_id=rr.material_id
+         AND c.quality_grade=rr.quality_grade
        JOIN materials m ON m.id=rr.material_id
        JOIN recycler_profiles rp ON rp.id=rr.recycler_profile_id
        JOIN recycler_materials rm ON rm.recycler_profile_id=rp.id
@@ -154,6 +164,13 @@ router.get('/offers', authenticate, authorize('recycler'), async (req,res) => {
        LEFT JOIN recycler_offers o ON o.recycler_request_id=rr.id
        WHERE rr.recycler_profile_id=? AND rr.fallback_status IN ('waiting','accepted','alternative_offered')
          AND rp.verification_status='verified'
+         AND NOT EXISTS (
+           SELECT 1 FROM cluster_members incompatible_cm
+           JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+           WHERE incompatible_cm.cluster_id=c.id
+             AND (incompatible_l.material_id<>c.material_id
+               OR incompatible_l.quality_grade<>c.quality_grade)
+         )
      ) matched
      ORDER BY matched.recycler_request_id DESC`,
     [profile.id]
@@ -200,7 +217,10 @@ router.post('/offers/:id/respond', authenticate, authorize('recycler'), async (r
       return res.json({ message:'Offer rejected' });
     }
 
-    const [clusters] = await conn.execute('SELECT * FROM clusters WHERE id=? FOR UPDATE', [offer.cluster_id]);
+    const [clusters] = await conn.execute(
+      `SELECT c.* FROM clusters c WHERE c.id=? FOR UPDATE`,
+      [offer.cluster_id]
+    );
     const cluster = clusters[0];
     if (!cluster) reject('This cluster no longer exists');
     debug.clusterStatus=cluster.status;
@@ -279,13 +299,26 @@ router.post('/offers/:id/respond', authenticate, authorize('recycler'), async (r
       `SELECT ${eligibleClusterQuantitySql('c','rr')} eligible_quantity_kg,
               (SELECT COUNT(DISTINCT cm.lot_id) FROM cluster_members cm
                JOIN waste_lots l ON l.id=cm.lot_id
-               WHERE cm.cluster_id=c.id AND l.material_id=c.material_id
-                 AND l.quality_grade=c.quality_grade
+               WHERE cm.cluster_id=c.id AND l.material_id=rr.material_id
+                 AND l.quality_grade=rr.quality_grade
+                 AND NOT EXISTS (
+                   SELECT 1 FROM cluster_members incompatible_cm
+                   JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+                   WHERE incompatible_cm.cluster_id=c.id
+                     AND (incompatible_l.material_id<>c.material_id
+                       OR incompatible_l.quality_grade<>c.quality_grade)
+                 )
                  AND (l.status IN ('available','clustered')
                    OR (l.status='reserved' AND c.reserved_recycler_profile_id=rr.recycler_profile_id))) eligible_lot_count
-       FROM clusters c JOIN (SELECT ? recycler_profile_id) rr
-       WHERE c.id=? FOR UPDATE`,
-      [profile.id,cluster.id]
+       FROM clusters c JOIN (
+         SELECT ? recycler_profile_id,? material_id,? quality_grade
+       ) rr
+       WHERE c.id=? AND c.material_id=rr.material_id AND c.quality_grade=rr.quality_grade
+       FOR UPDATE`,
+      [profile.id,
+       requirement?.material_id || cluster.material_id,
+       requirement?.quality_grade || cluster.quality_grade,
+       cluster.id]
     );
     const eligibleQuantity=Number(quantityRows[0]?.eligible_quantity_kg||0);
     const requiredMoq=requirement?Number(requirement.requested_qty_kg):Number(profile.moq_kg||0);
@@ -375,6 +408,7 @@ router.post('/offers/:id/respond', authenticate, authorize('recycler'), async (r
   } finally { conn.release(); }
 });
 
+
 router.post('/requirements', authenticate, authorize('recycler'), async (req,res,next) => {
   const conn = await pool.getConnection();
   try {
@@ -385,88 +419,250 @@ router.post('/requirements', authenticate, authorize('recycler'), async (req,res
       deadlineDays:z.number().int().min(1).max(365).default(10),
       clusterId:z.number().int().positive().optional()
     }).parse(req.body);
+
     const profile = await profileFor(req.user.sub);
-    if (!profile) return res.status(404).json({ message:'Recycler profile not found' });
-    if (profile.verification_status !== 'verified') {
-      return res.status(403).json({ message:'Only verified recyclers can submit material requirements' });
+
+    if (!profile) {
+      return res.status(404).json({ message:'Recycler profile not found' });
     }
+
+    if (profile.verification_status !== 'verified') {
+      return res.status(403).json({
+        message:'Only verified recyclers can submit material requirements'
+      });
+    }
+
     await conn.beginTransaction();
+    const [lockedProfiles] = await conn.execute(
+      'SELECT id FROM recycler_profiles WHERE id=? FOR UPDATE',
+      [profile.id]
+    );
+    if (!lockedProfiles.length) {
+      throw Object.assign(new Error('Recycler profile not found'), { status:404 });
+    }
+
     const [acceptedMaterial] = await conn.execute(
       `SELECT 1 FROM recycler_materials
        WHERE recycler_profile_id=? AND material_id=? AND accepted_grade=? LIMIT 1`,
       [profile.id,body.materialId,body.qualityGrade]
     );
+
     if (!acceptedMaterial.length) {
-      throw Object.assign(new Error('Add this material and quality grade to your accepted materials first'), { status:409 });
-    }
-    let clusterId = body.clusterId || null;
-    if (clusterId) {
-      const [matching] = await conn.execute(
-        `SELECT id FROM clusters WHERE id=? AND material_id=? AND quality_grade=? AND status IN ('forming','eligible','offered') FOR UPDATE`,
-        [clusterId,body.materialId,body.qualityGrade]
+      throw Object.assign(
+        new Error('Add this material and quality grade to your accepted materials first'),
+        { status:409 }
       );
-      if (!matching[0]) throw Object.assign(new Error('Selected cluster does not match the requirement'), { status:409 });
-    } else {
-      const [matching] = await conn.execute(
-        `SELECT c.id FROM clusters c JOIN (SELECT ? recycler_profile_id) rr
-         WHERE c.material_id=? AND c.quality_grade=? AND c.status IN ('forming','eligible','offered')
-         ORDER BY ${eligibleClusterQuantitySql('c','rr')} DESC LIMIT 1 FOR UPDATE`,
-        [profile.id,body.materialId,body.qualityGrade]
-      );
-      clusterId = matching[0]?.id || null;
     }
+
+let clusterId = body.clusterId ? Number(body.clusterId) : null;
+
+if (clusterId) {
+  const [matching] = await conn.execute(
+    `SELECT c.id
+     FROM clusters c
+     WHERE c.id = ?
+       AND c.material_id = ?
+       AND c.quality_grade = ?
+       AND c.status IN ('forming', 'eligible', 'offered')
+       AND NOT EXISTS (
+         SELECT 1
+         FROM cluster_members incompatible_cm
+         JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+         WHERE incompatible_cm.cluster_id=c.id
+           AND (incompatible_l.material_id<>c.material_id
+             OR incompatible_l.quality_grade<>c.quality_grade)
+       )
+       AND EXISTS (
+         SELECT 1
+         FROM cluster_members cm
+         JOIN waste_lots l ON l.id = cm.lot_id
+         WHERE cm.cluster_id = c.id
+           AND l.material_id = ?
+           AND l.quality_grade = c.quality_grade
+           AND (
+             l.status IN ('available', 'clustered')
+             OR (
+               l.status = 'reserved'
+               AND c.reserved_recycler_profile_id = ?
+             )
+           )
+       )
+     FOR UPDATE`,
+    [clusterId,body.materialId,body.qualityGrade,body.materialId,profile.id]
+  );
+
+  if (!matching.length) {
+    throw Object.assign(
+      new Error('Selected cluster does not match the requested material and quality.'),
+      { status:409 }
+    );
+  }
+} else {
+  const [matching] = await conn.execute(
+    `SELECT c.id
+     FROM clusters c
+     JOIN (
+       SELECT
+         ? AS recycler_profile_id,
+         ? AS material_id,
+         ? AS quality_grade
+     ) rr
+     WHERE c.material_id=rr.material_id
+       AND c.quality_grade = rr.quality_grade
+       AND c.status IN ('forming', 'eligible', 'offered')
+       AND NOT EXISTS (
+         SELECT 1
+         FROM cluster_members incompatible_cm
+         JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+         WHERE incompatible_cm.cluster_id=c.id
+           AND (incompatible_l.material_id<>c.material_id
+             OR incompatible_l.quality_grade<>c.quality_grade)
+       )
+       AND EXISTS (
+         SELECT 1
+         FROM cluster_members cm
+         JOIN waste_lots l ON l.id = cm.lot_id
+         WHERE cm.cluster_id = c.id
+           AND l.material_id = rr.material_id
+           AND l.quality_grade = rr.quality_grade
+           AND (
+             l.status IN ('available', 'clustered')
+             OR (
+               l.status = 'reserved'
+               AND c.reserved_recycler_profile_id = rr.recycler_profile_id
+             )
+           )
+       )
+     ORDER BY ${eligibleClusterQuantitySql('c', 'rr')} DESC
+     LIMIT 1
+     FOR UPDATE`,
+    [profile.id, body.materialId, body.qualityGrade]
+  );
+
+  clusterId = matching[0]?.id || null;
+}
+
+    const [existingRequests] = await conn.execute(
+      `SELECT id,cluster_id FROM recycler_requests
+       WHERE recycler_profile_id=? AND material_id=? AND quality_grade=?
+         AND requested_qty_kg=? AND cluster_id <=> ?
+         AND fallback_status IN ('waiting','fallback_pending','continued','alternative_offered')
+       ORDER BY id LIMIT 1 FOR UPDATE`,
+      [profile.id,body.materialId,body.qualityGrade,body.requestedQtyKg,clusterId]
+    );
+    if (existingRequests[0]) {
+      await conn.commit();
+      return res.json({
+        id:existingRequests[0].id,
+        clusterId:existingRequests[0].cluster_id,
+        message:'An equivalent active requirement already exists',
+        idempotent:true
+      });
+    }
+
     const [result] = await conn.execute(
       `INSERT INTO recycler_requests
-       (recycler_profile_id,cluster_id,material_id,quality_grade,requested_qty_kg,available_qty_kg,deadline_at,fallback_status)
-       VALUES (?,?,?,?,?,COALESCE((SELECT total_weight_kg FROM clusters WHERE id=?),0),DATE_ADD(NOW(),INTERVAL ? DAY),'waiting')`,
-      [profile.id,clusterId,body.materialId,body.qualityGrade,body.requestedQtyKg,clusterId,body.deadlineDays]
+       (recycler_profile_id,cluster_id,material_id,quality_grade,
+        requested_qty_kg,available_qty_kg,deadline_at,fallback_status)
+       VALUES (
+         ?,?,?,?,?,
+         COALESCE((SELECT total_weight_kg FROM clusters WHERE id=?),0),
+         DATE_ADD(NOW(),INTERVAL ? DAY),
+         'waiting'
+       )`,
+      [
+        profile.id,
+        clusterId,
+        body.materialId,
+        body.qualityGrade,
+        body.requestedQtyKg,
+        clusterId,
+        body.deadlineDays
+      ]
     );
+
     if (clusterId) {
       const [clusterRows] = await conn.execute(
         `SELECT ${eligibleClusterQuantitySql()} eligible_quantity_kg
-         FROM clusters c JOIN recycler_requests rr ON rr.id=? AND rr.cluster_id=c.id
-         WHERE c.id=? FOR UPDATE`,
+         FROM clusters c
+         JOIN recycler_requests rr ON rr.id=? AND rr.cluster_id=c.id
+         WHERE c.id=? AND c.material_id=rr.material_id
+           AND c.quality_grade=rr.quality_grade
+         FOR UPDATE`,
         [result.insertId,clusterId]
       );
-      const collected = Number(clusterRows[0]?.eligible_quantity_kg || 0);
+
+      const collected = Number(
+        clusterRows[0]?.eligible_quantity_kg || 0
+      );
+
       await conn.execute(
         'UPDATE recycler_requests SET available_qty_kg=? WHERE id=?',
         [collected,result.insertId]
       );
+
       if (collected >= body.requestedQtyKg) {
         const [rates] = await conn.execute(
           `SELECT indicative_rate FROM recycler_materials
            WHERE recycler_profile_id=? AND material_id=? AND accepted_grade=? LIMIT 1`,
           [profile.id,body.materialId,body.qualityGrade]
         );
+
         if (rates[0]) {
           await conn.execute(
-            `UPDATE clusters SET status='offered' WHERE id=? AND status IN ('forming','eligible','offered')`,
+            `UPDATE clusters SET status='offered'
+             WHERE id=? AND status IN ('forming','eligible','offered')`,
             [clusterId]
           );
+
           await conn.execute(
             `INSERT INTO recycler_offers
-             (recycler_profile_id,cluster_id,recycler_request_id,rate_per_kg,terms,status)
-             VALUES (?,?,?,?, 'Requested quantity reached; recycler acceptance required','pending')
+             (recycler_profile_id,cluster_id,recycler_request_id,
+              rate_per_kg,terms,status)
+             VALUES (
+               ?,?,?,?,
+               'Requested quantity reached; recycler acceptance required',
+               'pending'
+             )
              ON DUPLICATE KEY UPDATE
                recycler_request_id=VALUES(recycler_request_id),
                rate_per_kg=VALUES(rate_per_kg),
                terms=VALUES(terms),
                status='pending',
                requested_at=CURRENT_TIMESTAMP`,
-            [profile.id,clusterId,result.insertId,rates[0].indicative_rate]
+            [
+              profile.id,
+              clusterId,
+              result.insertId,
+              rates[0].indicative_rate
+            ]
           );
-          await conn.execute(`UPDATE clusters SET status='offered' WHERE id=?`, [clusterId]);
         }
       }
     }
+
     await conn.commit();
-    res.status(201).json({ id:result.insertId,clusterId,message:'Material requirement created' });
+
+    res.status(201).json({
+      id:result.insertId,
+      clusterId,
+      message:'Material requirement created'
+    });
+
   } catch (error) {
     await conn.rollback();
-    if (error?.issues) return res.status(400).json({ message:error.issues[0].message });
+
+    if (error?.issues) {
+      return res.status(400).json({
+        message:error.issues[0].message
+      });
+    }
+
     next(error);
-  } finally { conn.release(); }
+
+  } finally {
+    conn.release();
+  }
 });
 
 router.get('/requirements', authenticate, authorize('recycler'), async (req,res) => {
@@ -479,13 +675,23 @@ router.get('/requirements', authenticate, authorize('recycler'), async (req,res)
             GREATEST(0,rr.requested_qty_kg-${eligibleQuantity}) remaining_qty_kg,
             LEAST(100,(${eligibleQuantity}/NULLIF(rr.requested_qty_kg,0))*100) progress_percent,
             (SELECT COUNT(DISTINCT cm.lot_id) FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
-             WHERE cm.cluster_id=c.id AND l.material_id=c.material_id AND l.quality_grade=c.quality_grade
+             WHERE cm.cluster_id=c.id AND c.material_id=rr.material_id
+               AND c.quality_grade=rr.quality_grade
+               AND l.material_id=rr.material_id AND l.quality_grade=rr.quality_grade
+               AND NOT EXISTS (
+                 SELECT 1 FROM cluster_members incompatible_cm
+                 JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+                 WHERE incompatible_cm.cluster_id=c.id
+                   AND (incompatible_l.material_id<>c.material_id
+                     OR incompatible_l.quality_grade<>c.quality_grade)
+               )
                AND (l.status IN ('available','clustered')
                  OR (l.status='reserved' AND c.reserved_recycler_profile_id=rr.recycler_profile_id))) collector_count,
             rm.indicative_rate rate_per_kg
      FROM recycler_requests rr
      JOIN materials m ON m.id=rr.material_id
-     LEFT JOIN clusters c ON c.id=rr.cluster_id AND c.material_id=rr.material_id AND c.quality_grade=rr.quality_grade
+     LEFT JOIN clusters c ON c.id=rr.cluster_id AND c.material_id=rr.material_id
+       AND c.quality_grade=rr.quality_grade
      LEFT JOIN recycler_materials rm ON rm.recycler_profile_id=rr.recycler_profile_id
        AND rm.material_id=rr.material_id AND rm.accepted_grade=rr.quality_grade
      WHERE rr.recycler_profile_id=? ORDER BY rr.created_at DESC`,
@@ -531,6 +737,16 @@ router.post('/requirements/:id/decision', authenticate, authorize('recycler'), a
       );
       if (request.cluster_id) {
         await conn.execute(
+          `UPDATE waste_lots l
+           JOIN cluster_members cm ON cm.lot_id=l.id
+           JOIN clusters c ON c.id=cm.cluster_id
+           SET l.status='clustered'
+           WHERE c.id=? AND c.status='reserved' AND c.reserved_recycler_profile_id=?
+             AND l.material_id=c.material_id AND l.quality_grade=c.quality_grade
+             AND l.status='reserved'`,
+          [request.cluster_id,profile.id]
+        );
+        await conn.execute(
           `UPDATE clusters SET status='offered',reserved_recycler_profile_id=NULL
            WHERE id=? AND status='reserved' AND reserved_recycler_profile_id=?`,
           [request.cluster_id,profile.id]
@@ -561,9 +777,16 @@ router.post('/requirements/:id/decision', authenticate, authorize('recycler'), a
       return res.json({ message:'Request closed; no compatible cluster was available for alternative matching' });
     }
 
-    const [clusterRows] = await conn.execute('SELECT * FROM clusters WHERE id=? FOR UPDATE', [request.cluster_id]);
+    const [clusterRows] = await conn.execute(
+      `SELECT c.* FROM clusters c WHERE c.id=? FOR UPDATE`,
+      [request.cluster_id]
+    );
     const cluster = clusterRows[0];
     if (!cluster) throw Object.assign(new Error('Associated cluster no longer exists'), { status:409 });
+    if (Number(cluster.material_id)!==Number(request.material_id) ||
+        cluster.quality_grade!==request.quality_grade) {
+      throw Object.assign(new Error('The associated cluster no longer matches this requirement'), { status:409 });
+    }
     const [activePickups]=await conn.execute(
       `SELECT id FROM pickups WHERE cluster_id=? AND status<>'cancelled' LIMIT 1 FOR UPDATE`,
       [cluster.id]
@@ -571,6 +794,17 @@ router.post('/requirements/:id/decision', authenticate, authorize('recycler'), a
     if (['accepted','completed','cancelled'].includes(cluster.status) || activePickups.length ||
         (cluster.status==='reserved' && Number(cluster.reserved_recycler_profile_id)!==Number(profile.id))) {
       throw Object.assign(new Error('This cluster is already reserved or has an active pickup'), { status:409 });
+    }
+    if (cluster.status==='reserved' &&
+        Number(cluster.reserved_recycler_profile_id)===Number(profile.id)) {
+      await conn.execute(
+        `UPDATE waste_lots l
+         JOIN cluster_members cm ON cm.lot_id=l.id
+         SET l.status='clustered'
+         WHERE cm.cluster_id=? AND l.material_id=? AND l.quality_grade=?
+           AND l.status='reserved'`,
+        [cluster.id,cluster.material_id,cluster.quality_grade]
+      );
     }
     await conn.execute(
       `UPDATE clusters SET status='fallback',reserved_recycler_profile_id=NULL WHERE id=?`,
@@ -613,17 +847,31 @@ router.post('/requirements/:id/decision', authenticate, authorize('recycler'), a
       .sort((a,b) => a.distance-b.distance);
 
     for (const alternative of nearby) {
-      await conn.execute(
-        `INSERT INTO recycler_offers
-         (recycler_profile_id,cluster_id,rate_per_kg,terms,status)
-         VALUES (?,?,?,'Alternative recycler offer; collector confirmation required','pending')
-         ON DUPLICATE KEY UPDATE
-           rate_per_kg=IF(status IN ('rejected','reassigned','collector_declined'),VALUES(rate_per_kg),rate_per_kg),
-           terms=IF(status IN ('rejected','reassigned','collector_declined'),VALUES(terms),terms),
-           status=IF(status IN ('rejected','reassigned','collector_declined'),'pending',status),
-           requested_at=IF(status IN ('rejected','reassigned','collector_declined'),CURRENT_TIMESTAMP,requested_at)`,
-        [alternative.id,cluster.id,alternative.indicative_rate]
+      const [existingAlternativeOffers] = await conn.execute(
+        `SELECT id,status FROM recycler_offers
+         WHERE recycler_profile_id=? AND cluster_id=? AND recycler_request_id IS NULL
+           AND terms LIKE 'Alternative recycler offer%'
+         ORDER BY id LIMIT 1 FOR UPDATE`,
+        [alternative.id,cluster.id]
       );
+      if (existingAlternativeOffers[0]) {
+        if (['rejected','reassigned','collector_declined'].includes(existingAlternativeOffers[0].status)) {
+          await conn.execute(
+            `UPDATE recycler_offers SET rate_per_kg=?,
+               terms='Alternative recycler offer; collector confirmation required',
+               status='pending',requested_at=CURRENT_TIMESTAMP
+             WHERE id=?`,
+            [alternative.indicative_rate,existingAlternativeOffers[0].id]
+          );
+        }
+      } else {
+        await conn.execute(
+          `INSERT INTO recycler_offers
+           (recycler_profile_id,cluster_id,rate_per_kg,terms,status)
+           VALUES (?,?,?,'Alternative recycler offer; collector confirmation required','pending')`,
+          [alternative.id,cluster.id,alternative.indicative_rate]
+        );
+      }
       await conn.execute(
         `INSERT INTO notifications (user_id,title,message,type) VALUES (?,?,?,'offer')`,
         [alternative.user_id,'Alternative cluster offer',`${eligibleQuantity} kg of compatible material is available at ₹${alternative.indicative_rate}/kg.`]
@@ -706,10 +954,11 @@ router.post('/pickups/:id/schedule', authenticate, authorize('recycler'), async 
       `SELECT DISTINCT l.id lot_id,l.collector_id
        FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
        JOIN clusters c ON c.id=cm.cluster_id
-       WHERE cm.cluster_id=? AND l.material_id=c.material_id AND l.quality_grade=c.quality_grade
-         AND l.status='reserved'
+       WHERE cm.cluster_id=? AND l.material_id=c.material_id
+         AND l.quality_grade=c.quality_grade AND l.status='reserved'
+         AND c.reserved_recycler_profile_id=?
        ORDER BY l.id FOR UPDATE`,
-      [pickup.cluster_id]
+      [pickup.cluster_id,profile.id]
     );
     if (!lots.length) throw Object.assign(new Error('No eligible collector lots remain for this pickup'), { status:409 });
     const expiresAt = new Date(scheduledAt.getTime() + 24 * 60 * 60 * 1000);
@@ -796,7 +1045,9 @@ router.get('/pickups', authenticate, authorize('recycler'), async (req,res) => {
       (SELECT ro.rate_per_kg FROM recycler_offers ro WHERE ro.cluster_id=p.cluster_id
        AND ro.recycler_profile_id=p.recycler_profile_id AND ro.status IN ('accepted','collector_confirmed')
        ORDER BY ro.id DESC LIMIT 1) offered_rate_per_kg
-     FROM pickups p JOIN clusters c ON c.id=p.cluster_id JOIN materials m ON m.id=c.material_id
+     FROM pickups p JOIN clusters c ON c.id=p.cluster_id
+     JOIN materials m ON m.id=(SELECT l.material_id FROM cluster_members cm
+      JOIN waste_lots l ON l.id=cm.lot_id WHERE cm.cluster_id=c.id ORDER BY cm.id LIMIT 1)
      JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
      JOIN users cu ON cu.id=l.collector_id
      LEFT JOIN (

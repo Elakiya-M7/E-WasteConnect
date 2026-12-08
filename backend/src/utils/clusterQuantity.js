@@ -1,16 +1,42 @@
+
 function eligibleClusterQuantitySql(clusterAlias = 'c', requestAlias = 'rr') {
   return `COALESCE((
     SELECT SUM(cm.contribution_kg)
     FROM cluster_members cm
-    JOIN waste_lots l ON l.id=cm.lot_id
-    WHERE cm.cluster_id=${clusterAlias}.id
-      AND l.material_id=${clusterAlias}.material_id
-      AND l.quality_grade=${clusterAlias}.quality_grade
-      AND (
-        l.status IN ('available','clustered')
-        OR (l.status='reserved' AND ${clusterAlias}.reserved_recycler_profile_id=${requestAlias}.recycler_profile_id)
+    JOIN waste_lots l ON l.id = cm.lot_id
+    WHERE cm.cluster_id = ${clusterAlias}.id
+      AND ${clusterAlias}.material_id = ${requestAlias}.material_id
+      AND ${clusterAlias}.quality_grade = ${requestAlias}.quality_grade
+      AND l.material_id = ${requestAlias}.material_id
+      AND l.quality_grade = ${requestAlias}.quality_grade
+      AND l.quality_grade = ${clusterAlias}.quality_grade
+      AND NOT EXISTS (
+        SELECT 1
+        FROM cluster_members incompatible_cm
+        JOIN waste_lots incompatible_l ON incompatible_l.id = incompatible_cm.lot_id
+        WHERE incompatible_cm.cluster_id = ${clusterAlias}.id
+          AND (
+            incompatible_l.material_id <> ${clusterAlias}.material_id
+            OR incompatible_l.quality_grade <> ${clusterAlias}.quality_grade
+          )
       )
-  ),0)`;
+      AND (
+        l.status IN ('available', 'clustered')
+        OR (
+          l.status = 'reserved'
+          AND ${clusterAlias}.reserved_recycler_profile_id = ${requestAlias}.recycler_profile_id
+        )
+      )
+  ), 0)`;
 }
 
-module.exports = { eligibleClusterQuantitySql };
+function clusterMaterialIdSql(clusterAlias = 'c') {
+  return `(SELECT l.material_id
+    FROM cluster_members cm
+    JOIN waste_lots l ON l.id = cm.lot_id
+    WHERE cm.cluster_id = ${clusterAlias}.id
+    ORDER BY cm.id
+    LIMIT 1)`;
+}
+
+module.exports = { eligibleClusterQuantitySql, clusterMaterialIdSql };

@@ -17,12 +17,20 @@ const fallbackJob = require('./jobs/fallback');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: process.env.CORS_ORIGIN || 'http://localhost:5173' } });
+const allowedOrigins = (process.env.CORS_ORIGIN || 'http://localhost:5173')
+  .split(',')
+  .map(origin => origin.trim())
+  .filter(Boolean);
+const corsOrigin = (origin, callback) => {
+  if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+  return callback(new Error('Origin not allowed by CORS'));
+};
+const io = new Server(server, { cors: { origin: corsOrigin, credentials: true } });
 app.set('io', io);
 
 const uploadDirectory = path.resolve(__dirname, '../uploads');
 fs.mkdirSync(uploadDirectory, { recursive: true });
-app.use(cors({ origin: process.env.CORS_ORIGIN || 'http://localhost:5173', credentials: true }));
+app.use(cors({ origin: corsOrigin, credentials: true }));
 app.use(express.json({ limit: '2mb' }));
 
 app.get('/', (_req, res) => {

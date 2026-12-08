@@ -105,9 +105,15 @@ router.post('/', authenticate, authorize('collector'), upload.single('photo'), a
     const radius = Number(process.env.CLUSTER_RADIUS_KM || 3);
     const [existingClusters] = await conn.execute(
       `SELECT c.* FROM clusters c
-       WHERE c.material_id=? AND c.quality_grade=? AND c.status IN ('forming','eligible','offered')
+       WHERE c.material_id=? AND c.quality_grade=?
+         AND c.status IN ('forming','eligible','offered')
+         AND NOT EXISTS (
+           SELECT 1 FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
+           WHERE cm.cluster_id=c.id
+             AND (l.material_id<>c.material_id OR l.quality_grade<>c.quality_grade)
+         )
        FOR UPDATE`,
-      [parsed.materialId, parsed.qualityGrade]
+      [parsed.materialId,parsed.qualityGrade]
     );
     let clusterId = null;
     for (const cluster of existingClusters) {
@@ -124,7 +130,7 @@ router.post('/', authenticate, authorize('collector'), upload.single('photo'), a
       const [cluster] = await conn.execute(
         `INSERT INTO clusters (material_id,quality_grade,total_weight_kg,latitude,longitude,radius_km,status)
          VALUES (?,?,?,?,?,?,'forming')`,
-        [parsed.materialId, parsed.qualityGrade, parsed.estimatedWeightKg, parsed.latitude, parsed.longitude, radius]
+        [parsed.materialId,parsed.qualityGrade, parsed.estimatedWeightKg, parsed.latitude, parsed.longitude, radius]
       );
       clusterId = cluster.insertId;
     }
@@ -138,14 +144,16 @@ router.post('/', authenticate, authorize('collector'), upload.single('photo'), a
               AVG(l.latitude) latitude, AVG(l.longitude) longitude,
               COUNT(DISTINCT cm.lot_id) member_count
        FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
-       WHERE cm.cluster_id=? AND l.status IN ('available','clustered')`,
+       JOIN clusters c ON c.id=cm.cluster_id
+       WHERE cm.cluster_id=? AND l.material_id=c.material_id
+         AND l.quality_grade=c.quality_grade AND l.status IN ('available','clustered')`,
       [clusterId]
     );
     await conn.execute(
-      `UPDATE clusters SET total_weight_kg=?,latitude=?,longitude=?,
+      `UPDATE clusters SET material_id=?,quality_grade=?,total_weight_kg=?,latitude=?,longitude=?,
         status=CASE WHEN status='accepted' THEN status ELSE 'forming' END
        WHERE id=?`,
-      [clusterTotals.total, clusterTotals.latitude, clusterTotals.longitude, clusterId]
+      [parsed.materialId,parsed.qualityGrade,clusterTotals.total, clusterTotals.latitude, clusterTotals.longitude, clusterId]
     );
     const [requests] = await conn.execute(
       `SELECT rr.*,rp.user_id,rr.recycler_profile_id,rm.indicative_rate
@@ -347,9 +355,12 @@ router.post('/cluster/rebuild', authenticate, authorize('collector','admin'), as
 router.get('/clusters/mine', authenticate, authorize('collector'), async (req, res) => {
   const [rows] = await pool.execute(
     `SELECT c.*,m.name material_name,
-      (SELECT COUNT(*) FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id WHERE cm.cluster_id=c.id AND l.collector_id=?) collector_member_count,
+      (SELECT COUNT(*) FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
+       WHERE cm.cluster_id=c.id AND l.collector_id=?
+         AND l.material_id=c.material_id AND l.quality_grade=c.quality_grade) collector_member_count,
       (SELECT COUNT(DISTINCT cm2.lot_id) FROM cluster_members cm2 JOIN waste_lots l2 ON l2.id=cm2.lot_id
-       WHERE cm2.cluster_id=c.id AND l2.status IN ('available','clustered')) member_count,
+       WHERE cm2.cluster_id=c.id AND l2.material_id=c.material_id
+         AND l2.quality_grade=c.quality_grade AND l2.status IN ('available','clustered')) member_count,
       (SELECT rr.requested_qty_kg FROM recycler_requests rr
        JOIN recycler_profiles rp ON rp.id=rr.recycler_profile_id
        WHERE rr.cluster_id=c.id AND rr.material_id=c.material_id AND rr.quality_grade=c.quality_grade
@@ -369,7 +380,9 @@ router.get('/clusters/mine', authenticate, authorize('collector'), async (req, r
        ORDER BY rr.requested_qty_kg ASC LIMIT 1) offered_rate
      FROM clusters c JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
      JOIN materials m ON m.id=c.material_id
-     WHERE l.collector_id=? GROUP BY c.id,m.name
+     WHERE l.collector_id=? AND l.material_id=c.material_id
+       AND l.quality_grade=c.quality_grade
+     GROUP BY c.id,m.name
      ORDER BY c.created_at DESC`,
     [req.user.sub,req.user.sub]
   );
@@ -381,7 +394,8 @@ router.get('/offers/mine', authenticate, authorize('collector'), async (req,res)
     `SELECT o.*,c.total_weight_kg,c.quality_grade,m.name material_name,rp.business_name,
       c.status cluster_status
      FROM recycler_offers o JOIN clusters c ON c.id=o.cluster_id
-     JOIN materials m ON m.id=c.material_id JOIN recycler_profiles rp ON rp.id=o.recycler_profile_id
+     JOIN materials m ON m.id=c.material_id
+     JOIN recycler_profiles rp ON rp.id=o.recycler_profile_id
      WHERE EXISTS (
        SELECT 1 FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
        WHERE cm.cluster_id=c.id AND l.collector_id=?
@@ -398,7 +412,8 @@ router.get('/alternative-offers/mine', authenticate, authorize('collector'), asy
       (SELECT COUNT(DISTINCT l2.collector_id) FROM cluster_members cm2 JOIN waste_lots l2 ON l2.id=cm2.lot_id WHERE cm2.cluster_id=c.id) member_count,
       (SELECT COUNT(*) FROM offer_collector_confirmations occ WHERE occ.offer_id=o.id AND occ.decision='confirmed') confirmed_count,
       (SELECT decision FROM offer_collector_confirmations occ WHERE occ.offer_id=o.id AND occ.collector_user_id=? LIMIT 1) my_decision
-     FROM recycler_offers o JOIN clusters c ON c.id=o.cluster_id JOIN materials m ON m.id=c.material_id
+     FROM recycler_offers o JOIN clusters c ON c.id=o.cluster_id
+     JOIN materials m ON m.id=c.material_id
      JOIN recycler_profiles rp ON rp.id=o.recycler_profile_id
      WHERE EXISTS (SELECT 1 FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
                    WHERE cm.cluster_id=c.id AND l.collector_id=?)

@@ -105,7 +105,11 @@ router.post('/users/:id/status',async(req,res,next)=>{
 });
 
 router.get('/clusters',async(_req,res)=>{
- const [rows]=await pool.execute(`SELECT c.*,m.name material_name,(SELECT COUNT(*) FROM cluster_members WHERE cluster_id=c.id) member_count FROM clusters c JOIN materials m ON m.id=c.material_id ORDER BY c.created_at DESC`);
+ const [rows]=await pool.execute(`SELECT c.*,m.name material_name,(SELECT COUNT(*) FROM cluster_members WHERE cluster_id=c.id) member_count
+  FROM clusters c JOIN materials m ON m.id=(
+    SELECT l.material_id FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
+    WHERE cm.cluster_id=c.id ORDER BY cm.id LIMIT 1
+  ) ORDER BY c.created_at DESC`);
  res.json(rows);
 });
 
@@ -118,8 +122,9 @@ router.get('/weight-discrepancies',async(_req,res)=>{
           rp.business_name recycler_business_name
    FROM weight_records wr
    JOIN pickups p ON p.id=wr.pickup_id JOIN clusters c ON c.id=p.cluster_id
-   JOIN materials m ON m.id=c.material_id JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
-   JOIN waste_lots l ON l.id=wr.lot_id
+  JOIN waste_lots l ON l.id=wr.lot_id
+  JOIN materials m ON m.id=l.material_id
+   JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
    JOIN users cu ON cu.id=l.collector_id
    LEFT JOIN weight_records cwr ON cwr.pickup_id=wr.pickup_id AND cwr.lot_id <=> wr.lot_id AND cwr.side='collector'
    WHERE wr.side='recycler' AND wr.review_status IN ('pending','rejected')
@@ -192,13 +197,15 @@ router.post('/weight-records/:id/review',async(req,res,next)=>{
 
 router.get('/transactions',async(_req,res)=>{
  const [rows]=await pool.execute(
-  `SELECT t.*,p.status pickup_status,p.cluster_id,c.material_id,m.name material_name,
+  `SELECT t.*,p.status pickup_status,p.cluster_id,m.id material_id,m.name material_name,
           t.lot_id,l.collector_id,cu.name collector_name,rp.business_name recycler_business_name,
           py.id payment_id,COALESCE(py.status,'Not initiated') payment_status,py.provider payment_provider
    FROM transactions t JOIN pickups p ON p.id=t.pickup_id
-   JOIN clusters c ON c.id=p.cluster_id JOIN materials m ON m.id=c.material_id
+   JOIN clusters c ON c.id=p.cluster_id
+  LEFT JOIN waste_lots l ON l.id=t.lot_id
+  JOIN materials m ON m.id=COALESCE(l.material_id,c.material_id)
    JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
-   LEFT JOIN waste_lots l ON l.id=t.lot_id LEFT JOIN users cu ON cu.id=l.collector_id
+  LEFT JOIN users cu ON cu.id=l.collector_id
    LEFT JOIN payments py ON py.transaction_id=t.id ORDER BY t.created_at DESC`
  );
  res.json(rows);

@@ -10,8 +10,8 @@ import {
   Leaf, LogOut, Menu, PackagePlus, Recycle, Settings, ShieldCheck, Truck, UserRound, Users, X
 } from 'lucide-react'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api'
-const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || 'http://localhost:5000'
+const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:5000/api' : '/api')
+const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || (import.meta.env.DEV ? 'http://localhost:5000' : window.location.origin)
 
 const api = axios.create({ baseURL: API_URL })
 api.interceptors.request.use(config => {

@@ -68,8 +68,8 @@ async function loadHandoverByToken(conn, token, userId) {
      JOIN pickups p ON p.id=q.pickup_id
      JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
      JOIN clusters c ON c.id=p.cluster_id
-     JOIN materials m ON m.id=c.material_id
      LEFT JOIN waste_lots l ON l.id=q.lot_id
+     JOIN materials m ON m.id=COALESCE(l.material_id,c.material_id)
      LEFT JOIN users u ON u.id=l.collector_id
      WHERE q.qr_token_hash=? OR q.qr_token=? LIMIT 1 FOR UPDATE`,
     [tokenHash,token]
@@ -212,7 +212,7 @@ router.get('/pickups/mine', authenticate, authorize('collector'), async (req,res
       py.id payment_id,COALESCE(py.status,'Not initiated') payment_status,py.provider payment_provider
      FROM pickups p JOIN clusters c ON c.id=p.cluster_id
      JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
-     JOIN materials m ON m.id=c.material_id JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
+     JOIN materials m ON m.id=l.material_id JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
      LEFT JOIN transactions t ON t.pickup_id=p.id AND
        (t.lot_id=l.id OR (t.lot_id IS NULL AND
         (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
@@ -675,7 +675,7 @@ router.get('/transactions/mine', authenticate, authorize('collector','recycler',
     }
     if (filter.from) { conditions.push('DATE(COALESCE(t.created_at,p.created_at))>=?'); params.push(filter.from); }
     if (filter.to) { conditions.push('DATE(COALESCE(t.created_at,p.created_at))<=?'); params.push(filter.to); }
-    if (filter.materialId) { conditions.push('c.material_id=?'); params.push(filter.materialId); }
+    if (filter.materialId) { conditions.push('l.material_id=?'); params.push(filter.materialId); }
     if (filter.paymentStatus) { conditions.push(`COALESCE(py.status,'Not initiated')=?`); params.push(filter.paymentStatus); }
     if (filter.clusterId) { conditions.push('c.id=?'); params.push(filter.clusterId); }
     if (filter.reference) { conditions.push('t.transaction_reference LIKE ?'); params.push(`%${filter.reference}%`); }
@@ -712,7 +712,7 @@ router.get('/transactions/mine', authenticate, authorize('collector','recycler',
                ORDER BY (q.lot_id IS NULL),q.id LIMIT 1) handover_at
        FROM pickups p JOIN clusters c ON c.id=p.cluster_id
        JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
-       JOIN materials m ON m.id=c.material_id JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
+       JOIN materials m ON m.id=l.material_id JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
        JOIN users cu ON cu.id=l.collector_id
        LEFT JOIN transactions t ON t.pickup_id=p.id AND
          (t.lot_id=l.id OR (t.lot_id IS NULL AND
@@ -897,17 +897,20 @@ router.get('/transactions/:id/receipt', authenticate, async (req,res,next) => {
         py.provider_reference,py.paid_at,py.demo_confirmed_at,py.confirmation_note,
         py.created_at payment_created_at,
         p.id pickup_id,p.cluster_id,p.scheduled_at,p.created_at pickup_created_at,p.recycler_profile_id,
-        c.material_id,c.quality_grade,m.name material_name,
+        c.quality_grade,m.id material_id,m.name material_name,
         l.id lot_id,l.collector_id,l.estimated_weight_kg collector_estimated_weight_kg,l.address collector_address,
         cu.name collector_name,cu.email collector_email,rp.user_id recycler_user_id,
         ru.name recycler_name,ru.email recycler_email,rp.business_name recycler_business_name
+
        FROM transactions t JOIN pickups p ON p.id=t.pickup_id
        JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
        JOIN users ru ON ru.id=rp.user_id
-       JOIN clusters c ON c.id=p.cluster_id JOIN materials m ON m.id=c.material_id
+       JOIN clusters c ON c.id=p.cluster_id
        LEFT JOIN waste_lots l ON l.id=t.lot_id
+       JOIN materials m ON m.id=COALESCE(l.material_id,c.material_id)
        LEFT JOIN users cu ON cu.id=l.collector_id
        JOIN payments py ON py.transaction_id=t.id
+
        WHERE t.id=? AND py.status IN ('Paid','Demo Confirmed','Demo Paid') LIMIT 1`,
       [req.params.id]
     );
