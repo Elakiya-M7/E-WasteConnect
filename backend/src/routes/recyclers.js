@@ -468,9 +468,10 @@ if (clusterId) {
          SELECT 1
          FROM cluster_members incompatible_cm
          JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+         JOIN clusters incompatible_c ON incompatible_c.id=incompatible_cm.cluster_id
          WHERE incompatible_cm.cluster_id=c.id
-           AND (incompatible_l.material_id<>c.material_id
-             OR incompatible_l.quality_grade<>c.quality_grade)
+           AND (incompatible_l.material_id<>incompatible_c.material_id
+             OR incompatible_l.quality_grade<>incompatible_c.quality_grade)
        )
        AND EXISTS (
          SELECT 1
@@ -514,9 +515,10 @@ if (clusterId) {
          SELECT 1
          FROM cluster_members incompatible_cm
          JOIN waste_lots incompatible_l ON incompatible_l.id=incompatible_cm.lot_id
+         JOIN clusters incompatible_c ON incompatible_c.id=incompatible_cm.cluster_id
          WHERE incompatible_cm.cluster_id=c.id
-           AND (incompatible_l.material_id<>c.material_id
-             OR incompatible_l.quality_grade<>c.quality_grade)
+           AND (incompatible_l.material_id<>incompatible_c.material_id
+             OR incompatible_l.quality_grade<>incompatible_c.quality_grade)
        )
        AND EXISTS (
          SELECT 1

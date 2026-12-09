@@ -14,10 +14,11 @@ function eligibleClusterQuantitySql(clusterAlias = 'c', requestAlias = 'rr') {
         SELECT 1
         FROM cluster_members incompatible_cm
         JOIN waste_lots incompatible_l ON incompatible_l.id = incompatible_cm.lot_id
+        JOIN clusters incompatible_c ON incompatible_c.id = incompatible_cm.cluster_id
         WHERE incompatible_cm.cluster_id = ${clusterAlias}.id
           AND (
-            incompatible_l.material_id <> ${clusterAlias}.material_id
-            OR incompatible_l.quality_grade <> ${clusterAlias}.quality_grade
+            incompatible_l.material_id <> incompatible_c.material_id
+            OR incompatible_l.quality_grade <> incompatible_c.quality_grade
           )
       )
       AND (
