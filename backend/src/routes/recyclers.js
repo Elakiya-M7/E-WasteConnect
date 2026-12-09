@@ -1046,9 +1046,9 @@ router.get('/pickups', authenticate, authorize('recycler'), async (req,res) => {
        AND ro.recycler_profile_id=p.recycler_profile_id AND ro.status IN ('accepted','collector_confirmed')
        ORDER BY ro.id DESC LIMIT 1) offered_rate_per_kg
      FROM pickups p JOIN clusters c ON c.id=p.cluster_id
-     JOIN materials m ON m.id=(SELECT l.material_id FROM cluster_members cm
-      JOIN waste_lots l ON l.id=cm.lot_id WHERE cm.cluster_id=c.id ORDER BY cm.id LIMIT 1)
-     JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
+     JOIN cluster_members cm ON cm.cluster_id=c.id
+     JOIN waste_lots l ON l.id=cm.lot_id
+     JOIN materials m ON m.id=l.material_id
      JOIN users cu ON cu.id=l.collector_id
      LEFT JOIN (
        SELECT cluster_id,COUNT(*) member_count

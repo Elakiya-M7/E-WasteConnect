@@ -105,11 +105,17 @@ router.post('/users/:id/status',async(req,res,next)=>{
 });
 
 router.get('/clusters',async(_req,res)=>{
- const [rows]=await pool.execute(`SELECT c.*,m.name material_name,(SELECT COUNT(*) FROM cluster_members WHERE cluster_id=c.id) member_count
-  FROM clusters c JOIN materials m ON m.id=(
-    SELECT l.material_id FROM cluster_members cm JOIN waste_lots l ON l.id=cm.lot_id
-    WHERE cm.cluster_id=c.id ORDER BY cm.id LIMIT 1
-  ) ORDER BY c.created_at DESC`);
+ const [rows]=await pool.execute(`SELECT c.*,m.name material_name,
+   (SELECT COUNT(*) FROM cluster_members WHERE cluster_id=c.id) member_count
+  FROM clusters c
+  JOIN (
+    SELECT cm.cluster_id,MIN(l.material_id) material_id
+    FROM cluster_members cm
+    JOIN waste_lots l ON l.id=cm.lot_id
+    GROUP BY cm.cluster_id
+  ) cluster_material ON cluster_material.cluster_id=c.id
+  JOIN materials m ON m.id=cluster_material.material_id
+  ORDER BY c.created_at DESC`);
  res.json(rows);
 });
 

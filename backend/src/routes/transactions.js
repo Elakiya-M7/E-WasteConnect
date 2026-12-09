@@ -213,9 +213,13 @@ router.get('/pickups/mine', authenticate, authorize('collector'), async (req,res
      FROM pickups p JOIN clusters c ON c.id=p.cluster_id
      JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
      JOIN materials m ON m.id=l.material_id JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
+     LEFT JOIN (
+       SELECT cluster_id,COUNT(*) member_count
+       FROM cluster_members
+       GROUP BY cluster_id
+     ) legacy_count ON legacy_count.cluster_id=p.cluster_id
      LEFT JOIN transactions t ON t.pickup_id=p.id AND
-       (t.lot_id=l.id OR (t.lot_id IS NULL AND
-        (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+       (t.lot_id=l.id OR (t.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
      LEFT JOIN payments py ON py.transaction_id=t.id
      WHERE l.collector_id=? ORDER BY p.created_at DESC,l.id`,
     [req.user.sub]
@@ -714,9 +718,13 @@ router.get('/transactions/mine', authenticate, authorize('collector','recycler',
        JOIN cluster_members cm ON cm.cluster_id=c.id JOIN waste_lots l ON l.id=cm.lot_id
        JOIN materials m ON m.id=l.material_id JOIN recycler_profiles rp ON rp.id=p.recycler_profile_id
        JOIN users cu ON cu.id=l.collector_id
+       LEFT JOIN (
+         SELECT cluster_id,COUNT(*) member_count
+         FROM cluster_members
+         GROUP BY cluster_id
+       ) legacy_count ON legacy_count.cluster_id=p.cluster_id
        LEFT JOIN transactions t ON t.pickup_id=p.id AND
-         (t.lot_id=l.id OR (t.lot_id IS NULL AND
-          (SELECT COUNT(*) FROM cluster_members legacy_cm WHERE legacy_cm.cluster_id=p.cluster_id)=1))
+         (t.lot_id=l.id OR (t.lot_id IS NULL AND COALESCE(legacy_count.member_count,0)=1))
        LEFT JOIN payments py ON py.transaction_id=t.id
        WHERE ${conditions.length?conditions.join(' AND '):'1=1'}
        ORDER BY COALESCE(t.created_at,p.created_at) DESC,p.id DESC,l.id`,
