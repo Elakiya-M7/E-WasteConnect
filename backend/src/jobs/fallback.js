@@ -9,7 +9,9 @@ async function runFallbackCheck(io) {
     await conn.beginTransaction();
     const [expired] = await conn.execute(
       `SELECT rr.*,rp.user_id recycler_user_id,c.status cluster_status,
-              c.reserved_recycler_profile_id,${eligibleClusterQuantitySql()} eligible_quantity_kg
+              c.reserved_recycler_profile_id,
+              CASE WHEN c.id IS NULL OR c.material_id<>rr.material_id OR c.quality_grade<>rr.quality_grade
+                   THEN 0 ELSE 1 END cluster_matches_request
        FROM recycler_requests rr
        JOIN recycler_profiles rp ON rp.id=rr.recycler_profile_id
        LEFT JOIN clusters c ON c.id=rr.cluster_id
@@ -22,7 +24,17 @@ async function runFallbackCheck(io) {
     );
 
     for (const request of expired) {
-      const available = Number(request.eligible_quantity_kg || 0);
+      let eligibleQuantity = 0;
+      if (request.cluster_id) {
+        const [quantityRows] = await conn.execute(
+          `SELECT ${eligibleClusterQuantitySql('c', 'rr', true)} eligible_quantity_kg
+           FROM clusters c
+           WHERE c.id = ?`,
+          [request.recycler_profile_id, request.cluster_id]
+        );
+        eligibleQuantity = Number(quantityRows[0]?.eligible_quantity_kg || 0);
+      }
+      const available = request.cluster_matches_request ? eligibleQuantity : 0;
       if (available >= Number(request.requested_qty_kg) && request.cluster_id) {
         await conn.execute(
           `UPDATE recycler_requests SET fallback_status='alternative_offered',available_qty_kg=? WHERE id=? AND fallback_status='waiting'`,

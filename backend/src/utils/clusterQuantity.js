@@ -1,15 +1,12 @@
 
-function eligibleClusterQuantitySql(clusterAlias = 'c', requestAlias = 'rr') {
+function eligibleClusterQuantitySql(clusterAlias = 'c', requestAlias = 'rr', bindRecyclerProfile = false) {
   return `COALESCE((
     SELECT SUM(cm.contribution_kg)
     FROM cluster_members cm
     JOIN clusters quantity_c ON quantity_c.id = cm.cluster_id
     JOIN waste_lots l ON l.id = cm.lot_id
     WHERE quantity_c.id = ${clusterAlias}.id
-      AND quantity_c.material_id = ${requestAlias}.material_id
-      AND quantity_c.quality_grade = ${requestAlias}.quality_grade
-      AND l.material_id = ${requestAlias}.material_id
-      AND l.quality_grade = ${requestAlias}.quality_grade
+      AND l.material_id = quantity_c.material_id
       AND l.quality_grade = quantity_c.quality_grade
       AND NOT EXISTS (
         SELECT 1
@@ -25,7 +22,7 @@ function eligibleClusterQuantitySql(clusterAlias = 'c', requestAlias = 'rr') {
         l.status IN ('available', 'clustered')
         OR (
           l.status = 'reserved'
-          AND quantity_c.reserved_recycler_profile_id = ${requestAlias}.recycler_profile_id
+          AND quantity_c.reserved_recycler_profile_id = ${bindRecyclerProfile ? '?' : `${requestAlias}.recycler_profile_id`}
         )
       )
   ), 0)`;

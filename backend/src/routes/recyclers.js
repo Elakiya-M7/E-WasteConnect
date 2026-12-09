@@ -127,7 +127,7 @@ router.post('/documents', authenticate, authorize('recycler'), upload.single('do
 router.get('/offers', authenticate, authorize('recycler'), async (req,res) => {
   const profile = await profileFor(req.user.sub);
   if (!profile) return res.json([]);
-  const eligibleQuantity = eligibleClusterQuantitySql();
+  const eligibleQuantity = eligibleClusterQuantitySql('c', 'rr', true);
   const [rows] = await pool.execute(
     `SELECT matched.*,
             GREATEST(0,matched.requested_qty_kg-matched.eligible_quantity_kg) remaining_qty_kg,
@@ -173,7 +173,7 @@ router.get('/offers', authenticate, authorize('recycler'), async (req,res) => {
          )
      ) matched
      ORDER BY matched.recycler_request_id DESC`,
-    [profile.id]
+    [profile.id, profile.id, profile.id]
   );
   res.json(rows);
 });
@@ -296,7 +296,7 @@ router.post('/offers/:id/respond', authenticate, authorize('recycler'), async (r
     }
 
     const [quantityRows]=await conn.execute(
-      `SELECT ${eligibleClusterQuantitySql('c','rr')} eligible_quantity_kg,
+      `SELECT ${eligibleClusterQuantitySql('c','rr',true)} eligible_quantity_kg,
               (SELECT COUNT(DISTINCT cm.lot_id) FROM cluster_members cm
                JOIN waste_lots l ON l.id=cm.lot_id
                WHERE cm.cluster_id=c.id AND l.material_id=rr.material_id
@@ -315,7 +315,7 @@ router.post('/offers/:id/respond', authenticate, authorize('recycler'), async (r
        ) rr
        WHERE c.id=? AND c.material_id=rr.material_id AND c.quality_grade=rr.quality_grade
        FOR UPDATE`,
-      [profile.id,
+      [profile.id,profile.id,
        requirement?.material_id || cluster.material_id,
        requirement?.quality_grade || cluster.quality_grade,
        cluster.id]
@@ -535,10 +535,10 @@ if (clusterId) {
              )
            )
        )
-     ORDER BY ${eligibleClusterQuantitySql('c', 'rr')} DESC
+     ORDER BY ${eligibleClusterQuantitySql('c', 'rr', true)} DESC
      LIMIT 1
      FOR UPDATE`,
-    [profile.id, body.materialId, body.qualityGrade]
+    [profile.id, body.materialId, body.qualityGrade, profile.id]
   );
 
   clusterId = matching[0]?.id || null;
@@ -585,13 +585,13 @@ if (clusterId) {
 
     if (clusterId) {
       const [clusterRows] = await conn.execute(
-        `SELECT ${eligibleClusterQuantitySql()} eligible_quantity_kg
+        `SELECT ${eligibleClusterQuantitySql('c', 'rr', true)} eligible_quantity_kg
          FROM clusters c
          JOIN recycler_requests rr ON rr.id=? AND rr.cluster_id=c.id
          WHERE c.id=? AND c.material_id=rr.material_id
            AND c.quality_grade=rr.quality_grade
          FOR UPDATE`,
-        [result.insertId,clusterId]
+        [profile.id,result.insertId,clusterId]
       );
 
       const collected = Number(
@@ -670,7 +670,7 @@ if (clusterId) {
 router.get('/requirements', authenticate, authorize('recycler'), async (req,res) => {
   const profile = await profileFor(req.user.sub);
   if (!profile) return res.json([]);
-  const eligibleQuantity = eligibleClusterQuantitySql();
+  const eligibleQuantity = eligibleClusterQuantitySql('c', 'rr', true);
   const [rows] = await pool.execute(
     `SELECT rr.*,m.name material_name,c.id cluster_id,
             ${eligibleQuantity} collected_qty_kg,
@@ -697,7 +697,7 @@ router.get('/requirements', authenticate, authorize('recycler'), async (req,res)
      LEFT JOIN recycler_materials rm ON rm.recycler_profile_id=rr.recycler_profile_id
        AND rm.material_id=rr.material_id AND rm.accepted_grade=rr.quality_grade
      WHERE rr.recycler_profile_id=? ORDER BY rr.created_at DESC`,
-    [profile.id]
+    [profile.id,profile.id,profile.id,profile.id]
   );
   res.json(rows);
 });
@@ -813,10 +813,11 @@ router.post('/requirements/:id/decision', authenticate, authorize('recycler'), a
       [cluster.id]
     );
     const [quantityRows]=await conn.execute(
-       `SELECT ${eligibleClusterQuantitySql()} eligible_quantity_kg
+       `SELECT ${eligibleClusterQuantitySql('c', 'rr', true)} eligible_quantity_kg
         FROM clusters c JOIN recycler_requests rr ON rr.id=?
-        WHERE c.id=?`,
-       [request.id,cluster.id]
+        WHERE c.id=? AND c.material_id=rr.material_id
+          AND c.quality_grade=rr.quality_grade`,
+       [profile.id,request.id,cluster.id]
     );
     const eligibleQuantity=Number(quantityRows[0]?.eligible_quantity_kg||0);
     await conn.execute(
